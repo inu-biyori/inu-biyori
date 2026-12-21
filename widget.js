@@ -1,4 +1,4 @@
-// いぬ日和 Scriptable Widget — Ver.2.6.4
+// いぬ日和 Scriptable Widget — Ver.2.6.5
 // 小・中サイズ共通
 // Scriptableで一度実行して画像を準備。サイズはiPhone、テーマはアプリの設定画面で選択。
 const BASE = 'https://inu-biyori.github.io/inu-biyori/';
@@ -182,6 +182,18 @@ function itoEvent(date) {
  if(n>=810&&n<=816)return 'summerfestival';if(ITO_MOON_DATES[y]&&around(y+'-'+ITO_MOON_DATES[y]))return 'moonview';
  if(n>=1025&&n<=1031)return 'halloween';if(n>=1101&&n<=1103)return 'dogday';if(n>=1220&&n<=1225)return 'christmas';if(n===1231)return 'newyearseve';return null;
 }
+
+// Independent deterministic event lottery, one result per local half hour.
+function eventChance265(event,date,m){
+ if(!event)return false;
+ if(event==='newyearseve')return true;
+ const y=+date.slice(0,4),md=date.slice(5),main={newyear:'01-01',setsubun:y>=2026&&y<=2050&&y%4===1?'02-02':'02-03',valentine:'02-14',hinamatsuri:'03-03',childrensday:'05-05',tanabata:'07-07',moonview:ITO_MOON_DATES[y],halloween:'10-31',dogday:'11-01',christmas:'12-25'};
+ const key='ito-event-v265:'+event+':'+date+':'+Math.floor(m/30);
+ let h=2166136261;for(let i=0;i<key.length;i++)h=Math.imul(h^key.charCodeAt(i),16777619);
+ h^=h>>>16;h=Math.imul(h,0x85ebca6b);h^=h>>>13;h=Math.imul(h,0xc2b2ae35);h^=h>>>16;
+ return (h>>>0)/4294967296<(md===main[event]?.trim()?0.60:0.30);
+}
+
 function itoSeason(date) {
   const n=Number(date.slice(5).replace('-',''));
   if(n>=320&&n<=415)return 'sakura'; if(n>=601&&n<=715)return 'hydrangea';
@@ -265,7 +277,7 @@ function itoPeriod(d,date,m){
 function itoKind(d,now=Date.now(),rollOverride) {
   const c=d.current,a=d.daily||{},local=itoLocalTime(d,now),date=local.slice(0,10),m=itoMinute(local);
   const birthday=birthdayKind(widgetSettings.profiles,date);if(birthday)return birthday;
-  const event=itoEvent(date);if(event)return event;
+  const event=itoEvent(date);if(eventChance265(event,date,m))return event;
   const period=itoPeriod(d,date,m);
   const r=rollOverride===undefined?itoRoll(date,m):rollOverride;
   const rare=itoRare(period,r,d,local);if(rare)return rare;
@@ -353,7 +365,7 @@ async function getWeather() {
     const endpoint = 'https://api.open-meteo.com/v1/forecast?latitude='
       + place.latitude + '&longitude=' + place.longitude
       + '&current=temperature_2m,apparent_temperature,is_day,weather_code,wind_speed_10m,precipitation'
-      + '&hourly=temperature_2m,weather_code,precipitation_probability,is_day,cloud_cover'
+      + '&hourly=temperature_2m,apparent_temperature,weather_code,precipitation_probability,precipitation,wind_speed_10m,relative_humidity_2m,is_day,cloud_cover'
       + '&daily=temperature_2m_max,temperature_2m_min,sunrise,sunset,weather_code,precipitation_probability_max,precipitation_sum'
       + '&timezone=auto&wind_speed_unit=ms&forecast_days=7';
     const r = new Request(endpoint);
@@ -466,18 +478,79 @@ function halfDayPop(h,date,start,end){
   return values.length?Math.max(...values):null;
 }
 const pct=n=>Number.isFinite(n)?Math.round(n)+'%':'–';
+function walkAssessment(v){
+ const reasons=[];let level='good';
+ const add=(l,k)=>{reasons.push(k);if(l==='poor'||(l==='fair'&&level==='good'))level=l;};
+ if(Number.isFinite(v.code)&&v.code>=95)add('poor','雷雨の予報');
+ if(Number.isFinite(v.code)&&([56,57,66,67,71,73,75,77,85,86].includes(v.code)))add('poor','雪・凍結のおそれ');
+ if(Number.isFinite(v.rain)&&v.rain>=.1)add('poor','降水の予報');
+ else if(Number.isFinite(v.p)&&v.p>=50)add('poor','降水確率が高い');
+ else if(Number.isFinite(v.p)&&v.p>=30)add('fair','雨の可能性');
+ if(Number.isFinite(v.wind)&&v.wind>=6)add(v.wind>=10?'poor':'fair','風が強め');
+ if(Number.isFinite(v.temp)&&v.temp>25)add(v.temp>=28?'poor':'fair','暑さ');
+ if(Number.isFinite(v.temp)&&v.temp<5)add(v.temp<=0?'poor':'fair','冷え込み');
+ if(Number.isFinite(v.air)&&v.air>=25&&v.humidity>=70)add('fair','蒸し暑さ');
+ if(v.day===1&&Number.isFinite(v.air)&&v.air>=25&&Number.isFinite(v.cloud)&&v.cloud<=50)add('fair','日差し・路面の熱さのおそれ');
+ if(![v.temp,v.p,v.rain,v.wind].every(Number.isFinite)){reasons.push('一部の予報データなし');if(level==='good')level='unknown';}
+ return {level,reasons};
+}
+function walkPlan(d,date,future=false){
+ const h=d.hourly||{},rows=(h.time||[]).map((t,i)=>({t,temp:h.apparent_temperature?.[i]??h.temperature_2m?.[i],air:h.temperature_2m?.[i],p:h.precipitation_probability?.[i],rain:h.precipitation?.[i],wind:h.wind_speed_10m?.[i],code:h.weather_code?.[i],humidity:h.relative_humidity_2m?.[i],cloud:h.cloud_cover?.[i],day:h.is_day?.[i]})).filter(v=>v.t.slice(0,10)===date&&+v.t.slice(11,13)>=6&&+v.t.slice(11,13)<=21&&(future||v.t>=d.current.time.slice(0,13)+':00'));
+ const assessed=rows.map(walkAssessment),levels=assessed.map(x=>x.level);
+ let best=[-1,-1];for(let i=0;i<levels.length;i++){if(levels[i]!=='good')continue;let j=i+1;while(levels[j]==='good'&&+rows[j].t.slice(11,13)===+rows[j-1].t.slice(11,13)+1)j++;if(j-i>best[1]-best[0])best=[i,j];i=j-1;}
+ const hour=t=>Number(t.slice(11,13)),hh=n=>String(n).padStart(2,'0')+':00';
+ const range=best[0]>=0?hh(hour(rows[best[0]].t))+'〜'+hh(hour(rows[best[1]-1].t)+1):!rows.length?(!future&&Number(d.current.time.slice(11,13))>21?'今日の対象時間帯は終了':'予報データなし'):levels.every(x=>x==='unknown')?'予報データなし':levels.includes('fair')?'時間を選んで短めに':'おすすめできる時間帯は少なそう';
+ const groups=new Map();assessed.forEach((a,i)=>a.reasons.forEach(k=>{if(!groups.has(k))groups.set(k,[]);groups.get(k).push(hour(rows[i].t));}));
+ const reasonLines=[...groups].map(([label,ns])=>{const spans=[];for(const n of ns){const last=spans[spans.length-1];if(last&&n===last[1]+1)last[1]=n;else spans.push([n,n]);}return spans.map(([a,b])=>a===b?a+'時':a+'〜'+(b+1)+'時').join('・')+'：'+label;});
+ const level=!rows.length||levels.every(x=>x==='unknown')?'unknown':levels.every(x=>x==='good')?'good':levels.includes('good')||levels.includes('fair')?'fair':'poor';
+ const label={good:'お散歩日和',fair:'時間を選んで',poor:'無理せず',unknown:'判定なし'}[level];
+ const summary=!rows.length?'6〜21時の残りの予報を確認できません。':reasonLines.length?reasonLines.join('／'):'気温が穏やかで、雨や強い風の予報は少なめです。';
+ return {range,rows,levels,reasonLines,level,label,summary};
+}
+
+function lifeCommon265(c,h,a,i,future,bias){
+ const date=a.time[0],time=h.time||[],valid=Number.isFinite;
+ const row=j=>({t:time[j],air:h.temperature_2m?.[j],feel:h.apparent_temperature?.[j],p:h.precipitation_probability?.[j],rain:h.precipitation?.[j],wind:h.wind_speed_10m?.[j],rh:h.relative_humidity_2m?.[j],cloud:h.cloud_cover?.[j],code:h.weather_code?.[j],day:h.is_day?.[j]});
+ const rows=time.map((_,j)=>row(j)),today=rows.filter(v=>v.t.slice(0,10)===date),hours=(v)=>+v.t.slice(11,13);
+ const upcoming=future?today:rows.slice(Math.max(0,i),Math.max(0,i)+12);
+ const remaining=future?today:today.filter(v=>v.t>=c.time.slice(0,13)+':00');
+ const daylight=remaining.filter(v=>hours(v)>=6&&hours(v)<18);
+ const max=(rs,k)=>{const v=rs.map(r=>r[k]).filter(valid);return v.length?Math.max(...v):null;};
+ const min=(rs,k)=>{const v=rs.map(r=>r[k]).filter(valid);return v.length?Math.min(...v):null;};
+ const fmt=v=>valid(v)?Math.round(v):'—',temp=v=>fmt(v)+'℃',clock=v=>(v.t.slice(0,10)!==date?'翌':'')+v.t.slice(11,16);
+ const periods=rs=>{let spans=[];for(const r of rs){const t=Date.parse(r.t+'Z'),last=spans[spans.length-1];if(last&&t-last[1]===3600000){last[1]=t;last[3]=r;}else spans.push([t,t,r,r]);}return spans.map(x=>clock(x[2])+(x[0]!==x[1]?'〜'+clock(x[3]):'')).join('・');};
+ const p=max(upcoming,'p'),rainy=upcoming.filter(v=>v.rain>=.1||v.p>=50),chance=upcoming.filter(v=>v.rain>=.1||v.p>=30);
+ const currentRain=!future&&valid(c.precipitation)&&c.precipitation>=.1,wet=currentRain||rainy.length>0;
+ const umbrellaValue=wet?'必要':p===null||upcoming.some(v=>!valid(v.p)||!valid(v.rain))?'不明':chance.length?'折りたたみ':'不要';
+ const umbrellaNote=(currentRain?'現在降水あり。':'')+((wet?rainy:chance).length?periods(wet?rainy:chance)+'ごろ／':'')+(future?'予報日':'今後12時間')+' 最大 '+fmt(p)+'%';
+ const t=c.apparent_temperature??c.temperature_2m,wind=c.wind_speed_10m,adjust=t+(Number.isFinite(bias)?bias:0),clothes=adjust<5?'厚手のダウン':adjust<12?'ダウン・コート':adjust<18?'薄手の上着':adjust<23?'長袖':adjust<28?'半袖＋羽織り':'半袖・涼しい服';
+ const dayLow=min(today,'feel'),dayHigh=max(today,'feel'),delta=valid(dayLow)&&valid(dayHigh)?dayHigh-dayLow:0;
+ const clothingNote='体感 '+temp(t)+(delta>=8?'／一日の体感差 '+fmt(delta)+'℃・調節しやすい服装を':'');
+ const goodDry=daylight.filter(v=>[v.air,v.p,v.rain,v.rh,v.wind].every(valid)&&v.rain<.1&&v.p<30&&v.air>=15&&v.rh<75&&v.wind<10);
+ const riskyDry=daylight.filter(v=>v.rain>=.1||v.p>=50||v.wind>=10);
+ const completeDry=daylight.filter(v=>[v.air,v.p,v.rain,v.rh,v.wind].every(valid));
+ let longestDry=0,dryRun=0,previousDry=null;for(const v of goodDry){dryRun=previousDry!==null&&Date.parse(v.t+'Z')-previousDry===3600000?dryRun+1:1;previousDry=Date.parse(v.t+'Z');longestDry=Math.max(longestDry,dryRun);}
+ const laundry=longestDry>=3?{v:'外干し向き',l:riskyDry.length?'fair':'good',n:periods(goodDry)+'ごろが目安'+(riskyDry.length?'／雨・風注意 '+periods(riskyDry):'')}:riskyDry.length?{v:'部屋干し',l:'poor',n:'雨・強風の予報 '+periods(riskyDry)}:!completeDry.length?{v:'データなし',l:null,n:daylight.length?'予報の一部が不足':'残りの日中の予報なし'}:{v:'乾きにくい',l:'fair',n:'気温・湿度・降水からの目安'};
+ const walk=walkPlan({current:c,hourly:h},date,future);
+ const windKnown=valid(wind),tKnown=valid(t),runPoor=wet||windKnown&&wind>=10||tKnown&&t>=28,runFair=umbrellaValue!=='不要'||tKnown&&(t<=5||t>=23)||windKnown&&wind>=6;
+ const runReasons=[wet?'降水の予報':chance.length?'雨の可能性':'',tKnown&&t>=23?'暑さ':tKnown&&t<=5?'冷え込み':'',windKnown&&wind>=6?'風が強め':''].filter(Boolean);
+ const ventPoor=c.precipitation>=.1||windKnown&&wind>=10,ventFair=tKnown&&(t<=5||t>=30)||windKnown&&wind>=6;
+ const night=today.filter(v=>hours(v)>=18&&v.day!==1),clouds=night.map(v=>v.cloud).filter(valid),cloud=clouds.length?Math.round(clouds.reduce((a,b)=>a+b,0)/clouds.length):null;
+ const moonAge=((Date.parse(date+'T12:00:00Z')-Date.UTC(2000,0,6,18,14))/86400000%29.53058867+29.53058867)%29.53058867,brightMoon=moonAge>=11&&moonAge<=18;
+ const obj=(icon,v,n,l=null)=>({icon,v,n,l});
+ return {
+ clothes:obj(!tKnown?'jacket':adjust<12?'coat':adjust<23?'jacket':'shirt',tKnown?clothes:'不明',clothingNote),
+ umbrella:obj(wet?'umbrella':'folded',umbrellaValue,umbrellaNote),
+ walk:obj('paw',walk.label,walk.summary,walk.level==='unknown'?null:walk.level),
+ laundry:obj('shirt',laundry.v,laundry.n,laundry.l),
+ run:obj('run',runPoor?'屋内も検討':!tKnown||!windKnown||umbrellaValue==='不明'?'データ不足':runFair?'時間を選んで':'走りやすそう',(runReasons.join('・')||'気温・雨・風の目安')+'／体感 '+temp(t),runPoor?'poor':!tKnown||!windKnown||umbrellaValue==='不明'?null:runFair?'fair':'good'),
+ ventilate:obj('ventilate',ventPoor?'雨・風に注意':!tKnown||!windKnown||!valid(c.precipitation)?'データ不足':ventFair?'短時間で':'風を取り込みやすい','風 '+fmt(wind)+' m/s・体感 '+temp(t),ventPoor?'poor':!tKnown||!windKnown||!valid(c.precipitation)?null:ventFair?'fair':'good'),
+ stars:obj('moon',cloud===null?'データなし':cloud>65?'見えにくい':cloud>35?'雲の合間に':brightMoon?'月明かりに注意':'見えそう','今夜の雲量 '+fmt(cloud)+'%'+(cloud===null?'':(brightMoon?'／満月に近い時期':'／街灯や月明かりも考慮')),cloud===null?null:cloud>65?'poor':cloud>35||brightMoon?'fair':'good')
+ };
+}
 function widgetLife(c,h,a,i){
-  const ps=(h.precipitation_probability||[]).slice(i,i+12).filter(Number.isFinite),p=ps.length?Math.max(...ps):null;
-  const t=c.apparent_temperature,wind=c.wind_speed_10m,wet=p!==null&&p>=50,dp=a.precipitation_probability_max?.[0],rain=a.precipitation_sum?.[0];
-  const night=h.time.map((v,j)=>({v,j})).filter(({v,j})=>v.slice(0,10)===a.time[0]&&+v.slice(11,13)>=18&&h.is_day?.[j]!==1).map(({j})=>h.cloud_cover?.[j]).filter(Number.isFinite);
-  const clouds=night.length?night.reduce((a,b)=>a+b,0)/night.length:null;
-  return {clothes:[t+widgetSettings.bias<12?'coat':t+widgetSettings.bias<23?'jacket':'shirt',Number.isFinite(t)?clothes(t):'服装：不明'],
-    umbrella:[wet?'umbrella':'folded',p===null?'傘：不明':wet?'傘が必要':p>=30?'折りたたみ傘':'傘は不要'],
-    walk:['paw',wet||wind>=10?'お散歩：無理せず':p===null||t<5||t>26||wind>=6?'お散歩：時間を選んで':'お散歩日和'],
-    laundry:['shirt',dp==null?'洗濯：不明':dp>=50||rain>=1?'部屋干し':dp>=30||a.temperature_2m_max[0]<15?'乾きにくい':'外干し向き'],
-    run:['run',wet||wind>=10||t>=28?'屋内も検討':p===null||t<=5||t>=23||wind>=6?'時間を選んで':'走りやすそう'],
-    ventilate:['ventilate',c.precipitation>0||wind>=10?'雨・風に注意':t<=5||t>=30||wind>=6?'短時間で換気':'換気しやすい'],
-    stars:['moon',clouds===null?'星空：不明':clouds>65?'見えにくい':clouds>35?'雲の合間に':'星空が見えそう']};
+ const base=lifeCommon265(c,h,a,i,false,widgetSettings.bias);
+ return Object.fromEntries(Object.entries(base).map(([k,v])=>[k,[v.icon,k==='umbrella'?({'必要':'傘が必要','折りたたみ':'折りたたみ傘','不要':'傘は不要','不明':'傘：不明'}[v.v]||v.v):v.v]]));
 }
 function makeRasterWidget(data,artwork,artMissing,kind){
   const c=data.current,h=data.hourly,a=data.daily,small=family==='small',theme=choice.theme;
@@ -571,11 +644,11 @@ function makeRasterWidget(data,artwork,artMissing,kind){
   w.addSpacer();const footer=w.addStack();footer.layoutHorizontally();if(typeof footer.bottomAlignContent==='function')footer.bottomAlignContent();
   if(artMissing)mark('画像未取得');
   if(small){
-    const stamp=footer.addText(!widgetExecution?'v2.6.4\nOpen-Meteo':notices.includes('保存済み予報')?'保存 '+c.time.slice(11,16)+'\nOpen-Meteo':notices.length?short(notices.join('・'),13)+'\nOpen-Meteo':'気象 '+c.time.slice(11,16)+'\nOpen-Meteo');
+    const stamp=footer.addText(!widgetExecution?'v2.6.5\nOpen-Meteo':notices.includes('保存済み予報')?'保存 '+c.time.slice(11,16)+'\nOpen-Meteo':notices.length?short(notices.join('・'),13)+'\nOpen-Meteo':'気象 '+c.time.slice(11,16)+'\nOpen-Meteo');
     stamp.font=Font.systemFont(7);stamp.textColor=new Color(MUTED);stamp.lineLimit=2;stamp.minimumScaleFactor=.7;stamp.url='https://open-meteo.com/';
   }else{
     footer.addSpacer();
-    const stamp=footer.addText((widgetExecution?'':'v2.6.4  ')+(notices.length?notices.join('・')+' ':'')+footerTime(data));
+    const stamp=footer.addText((widgetExecution?'':'v2.6.5  ')+(notices.length?notices.join('・')+' ':'')+footerTime(data));
     stamp.font=Font.systemFont(8);stamp.textColor=new Color(MUTED);stamp.lineLimit=1;stamp.minimumScaleFactor=.75;
     footer.addSpacer(5);
     const source=footer.addText('Open-Meteo');source.font=Font.systemFont(8);source.textColor=new Color(MUTED);source.url='https://open-meteo.com/';source.lineLimit=1;footer.addSpacer(7);
@@ -595,14 +668,15 @@ function makeNativeWidget(data,artwork,artMissing,kind){
   const red='#bd6458',blue='#678fa7',line='#e3d5be',cache={};
   const fallback={sun:'☀',partly:'⛅',cloud:'☁',fog:'≋',rain:'☂',snow:'❄',thunder:'⚡',moon:'☾',mooncloud:'☾',coat:'🧥',jacket:'🧥',shirt:'👕',umbrella:'☂',folded:'☂',paw:'🐾',run:'走',ventilate:'風'};
   const short=(v,n)=>Array.from(String(v)).length>n?Array.from(String(v)).slice(0,n-1).join('')+'…':String(v);
-  let screen=390;
-  try{screen=Device.screenSize().width;}catch(_){}
+  let screen=390,screenH=844;
+  try{const sz=Device.screenSize();screen=sz.width;screenH=sz.height;}catch(_){}
   // Conservative widths for iPhone sizes; avoid overflow on smaller screens.
   const mediumW=screen<360?292:screen<390?321:screen<414?338:screen<428?360:364;
   const smallW=screen<360?141:screen<390?148:screen<414?158:169;
-  const bodyW=(small?smallW:mediumW)-(small?16:10);
-  const w=new ListWidget();w.setPadding(small?5:4,small?8:5,small?4:3,small?8:5);w.backgroundColor=new Color(BG);w.spacing=0;
-  const body=w.addStack();body.layoutHorizontally();body.centerAlignContent();body.spacing=0;
+  const bodyW=(small?smallW:mediumW)-(small?16:8);
+  const standard=!small&&theme==='standard',bodyH=screenH<700?108:screenH<800?115:screenH<890?126:135;
+  const w=new ListWidget();w.setPadding(small?5:4,small?8:4,small?4:2,small?8:4);w.backgroundColor=new Color(BG);w.spacing=0;
+  const body=w.addStack();body.layoutHorizontally();body.centerAlignContent();body.spacing=0;if(standard)body.size=new Size(bodyW,bodyH);
   function txt(p,value,fs,bold=false,color=INK,align='left',scale=.75){
     const t=p.addText(String(value));t.font=bold?Font.boldSystemFont(fs):Font.systemFont(fs);t.textColor=new Color(color);t.lineLimit=1;t.minimumScaleFactor=scale;
     if(align==='center'&&typeof t.centerAlignText==='function')t.centerAlignText();
@@ -652,12 +726,12 @@ function makeNativeWidget(data,artwork,artMissing,kind){
   }
   function range(p,fs){const r=row(p);txt(r,'↑'+high,fs,true,red);r.addSpacer(5);txt(r,'↓'+low,fs,true,blue);}
   function current(p,width,large){
-    txt(p,short(place.name,small?10:13),large?12.5:10,true);
-    p.addSpacer(1);daily(p,forecast,Math.min(width,large?60:43),large?31:23);
-    txt(p,display,large?(display.length>3?30:38):(display.length>3?20:27),true,INK,'left',.7);
-    txt(p,forecast.label,large?11.5:9,false,INK,'left',.72);
-    p.addSpacer(1);range(p,large?11.5:9);
-    p.addSpacer(1);txt(p,'午前'+am+' 午後'+pm,large?8.5:7.5,false,MUTED,'left',.62);
+    txt(p,short(place.name,small?10:13),large?(standard&&screenH<800?11:12.5):10,true);
+    p.addSpacer(1);daily(p,forecast,Math.min(width,large?64:43),large?(standard?(screenH<800?25:30):31):23);
+    txt(p,display,large?(display.length>3?30:standard&&screenH<800?33:38):(display.length>3?20:27),true,INK,'left',.7);
+    txt(p,forecast.label,large?(standard&&screenH<800?10:11.5):9,false,INK,'left',.72);
+    p.addSpacer(1);range(p,large?(standard&&screenH<800?10:12):9);
+    p.addSpacer(1);txt(p,'午前'+am+' 午後'+pm,large?9:7.5,false,MUTED,'left',.62);
   }
   function day(p,j,width){
     const k=di+j,name=j===0?'今日':j===1?'明日':a.time[k]?.slice(5).replace('-','/')||'—';
@@ -686,34 +760,34 @@ function makeNativeWidget(data,artwork,artMissing,kind){
     if(theme==='art'){left.addSpacer(1);txt(left,short(message,14),8,false,INK,'center',.65);}
     body.addSpacer(4);current(col(body,rightW),rightW,false);
   }else{
-    const gap=4,available=bodyW-gap*2;
-    const leftW=Math.floor(available*.354),middleW=Math.floor(available*.254),rightW=available-leftW-middleW;
-    const left=col(body,leftW,true);dog(left,leftW,108);left.addSpacer(2);txt(left,short(message,30),10,false,INK,'center',.68);
-    body.addSpacer(gap);current(col(body,middleW),middleW,true);body.addSpacer(gap);
-    const right=col(body,rightW);
+    const gap=3,available=bodyW-gap*2;
+    const leftW=Math.floor(available*.358),middleW=Math.floor(available*.254),rightW=available-leftW-middleW;
+    const left=col(body,leftW,true);left.size=new Size(leftW,bodyH);left.addSpacer();const artRow=row(left);artRow.addSpacer();dog(artRow,leftW,bodyH-19);artRow.addSpacer();left.addSpacer(3);const messageRow=row(left);messageRow.addSpacer();txt(messageRow,short(message,30),10.5,false,INK,'center',.68);messageRow.addSpacer();left.addSpacer();
+    body.addSpacer(gap);const center=col(body,middleW);center.size=new Size(middleW,bodyH);center.addSpacer();current(center,middleW,true);center.addSpacer();body.addSpacer(gap);
+    const right=col(body,rightW);right.size=new Size(rightW,bodyH);right.addSpacer();
     const hours=row(right);hours.spacing=1;const cw=Math.floor((rightW-3)/4);
     for(let j=0;j<4;j++){
-      const k=i+j*3,one=col(hours,cw,true),hr=forecastHour(h.time[k],c.time);
+      const k=i+j*3,one=col(hours,j===3?rightW-3-cw*3:cw,true),hr=forecastHour(h.time[k],c.time);
       txt(one,hr,hr.length>3?9:10.5,false,MUTED,'center',.72);one.addSpacer(2);
-      icon(one,weatherIcon(h.weather_code[k],h.is_day?.[k]),cw-1,28);
-      one.addSpacer(2);txt(one,temp(h.temperature_2m[k]),15,true,INK,'center');
+      icon(one,weatherIcon(h.weather_code[k],h.is_day?.[k]),cw-1,standard&&screenH<800?26:32);
+      one.addSpacer(2);txt(one,temp(h.temperature_2m[k]),standard&&screenH<800?14:16,true,INK,'center');
     }
-    right.addSpacer(4);const sep=right.addStack();sep.size=new Size(rightW,.7);sep.backgroundColor=new Color(line);right.addSpacer(4);
+    right.addSpacer();const sep=right.addStack();sep.size=new Size(rightW,.7);sep.backgroundColor=new Color(line);right.addSpacer();
     const metrics=widgetLife(c,h,a,i);
     for(const key of choice.life.slice(0,2)){
       const m=metrics[key];if(!m)continue;
-      const r=row(right);icon(r,m[0],22,22);r.addSpacer(3);txt(r,short(m[1],13),m[1].length>8?10.5:12,true,INK,'left',.68);right.addSpacer(2);
+      const r=row(right);icon(r,m[0],24,standard&&screenH<800?20:24);r.addSpacer(3);txt(r,short(m[1],13),m[1].length>8?10.5:standard&&screenH<800?11:13,true,INK,'left',.68);right.addSpacer();
     }
   }
-  w.addSpacer();
+  if(standard)w.addSpacer(2);else w.addSpacer();
   const footer=w.addStack();footer.layoutHorizontally();footer.spacing=0;if(typeof footer.bottomAlignContent==='function')footer.bottomAlignContent();
   if(artMissing)mark('画像未取得');
   if(small){
-    const stamp=footer.addText(!widgetExecution?'v2.6.4\nOpen-Meteo':notices.includes('保存済み予報')?'保存 '+c.time.slice(11,16)+'\nOpen-Meteo':notices.length?short(notices.join('・'),13)+'\nOpen-Meteo':'気象 '+c.time.slice(11,16)+'\nOpen-Meteo');
+    const stamp=footer.addText(!widgetExecution?'v2.6.5\nOpen-Meteo':notices.includes('保存済み予報')?'保存 '+c.time.slice(11,16)+'\nOpen-Meteo':notices.length?short(notices.join('・'),13)+'\nOpen-Meteo':'気象 '+c.time.slice(11,16)+'\nOpen-Meteo');
     stamp.font=Font.systemFont(7);stamp.textColor=new Color(MUTED);stamp.lineLimit=2;stamp.minimumScaleFactor=.7;stamp.url='https://open-meteo.com/';
   }else{
     footer.addSpacer();
-    txt(footer,(widgetExecution?'':'v2.6.4  ')+(notices.length?notices.join('・')+' ':'')+footerTime(data),8,false,MUTED,'left',.75);
+    txt(footer,(widgetExecution?'':'v2.6.5  ')+(notices.length?notices.join('・')+' ':'')+footerTime(data),8,false,MUTED,'left',.75);
     footer.addSpacer(5);const source=txt(footer,'Open-Meteo',8,false,MUTED);source.url='https://open-meteo.com/';footer.addSpacer(7);
   }
   footer.addSpacer();addRefreshButton(footer);
